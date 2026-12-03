@@ -6,13 +6,16 @@
     מריצים מתיקיית הפרויקט:  npm run release:win
     עם פרמטרים:              npm run release:win -- -Bump minor -Notes "תיקון א|תיקון ב"
 
+      0. בודק שהקוד במחשב זהה ל-GitHub: ענף main, בלי שינויים שלא נשמרו, בלי commits שלא נדחפו
+         ובלי עדכונים שעוד לא נמשכו (אחרת יתפרסם קוד שלא נמצא בשרת). ואז npm run lint.
       1. בודק מה הגרסה שכבר באתר (latest.yml).
       2. מעלה את מספר הגרסה ב-package.json (ברירת מחדל: patch, למשל 1.0.0 -> 1.0.1).
       3. בונה מתקין: dist\FastTranslate-Setup-v<גרסה>.exe, וגם .blockmap ו-latest.yml.
       4. מעלה ל-R2 של האתר (downloads.imreykodesh.com/downloads/fasttranslate). latest.yml עולה אחרון,
          כך שהתוכנות המותקנות לא רואות גרסה חדשה לפני שהמתקין שלה כבר באתר.
       5. בודק שהאתר מגיש את הגרסה החדשה.
-      6. שומר את מספר הגרסה ב-git ודוחף ל-GitHub (commit + tag).
+      6. שומר את מספר הגרסה ב-git ודוחף ל-GitHub (commit + tag). דחיפה שנכשלה = קוד יציאה 1.
+    אם משהו נכשל לפני ההעלאה ל-R2, package.json חוזר לגרסה הקודמת (כדי שהריצה הבאה לא תדלג על מספר).
 
     דרישות: node, git, ו-wrangler מחובר לחשבון Cloudflare (npm install -g wrangler ואז wrangler login).
     קוד יציאה: 0 הצלחה, 1 שגיאה.
@@ -24,7 +27,7 @@
     "מה חדש", מופרד ב-|. מוצג למשתמשים בחלון האודות כשהעדכון מוכן.
 
 .PARAMETER NoGit
-    לא לעשות commit ודחיפה של מספר הגרסה.
+    לא לבדוק את מצב git בהתחלה, ולא לעשות commit ודחיפה של מספר הגרסה.
 #>
 param(
     [ValidateSet('patch', 'minor', 'major', 'none')]
@@ -75,6 +78,9 @@ function Get-LiveVersion {
 $root = Split-Path -Parent $PSScriptRoot
 $notesFile = Join-Path $root 'build\release-notes.md'
 $exitCode = 0
+$bumped = $false
+$uploadStarted = $false
+$committed = $false
 Push-Location -LiteralPath $root
 try {
     # --- 0. כלים
@@ -87,6 +93,27 @@ try {
         $exitCode = 1; return
     }
 
+    # --- 0א. הקוד במחשב זהה ל-GitHub (מה שמתפרסם חייב להיות קודם בשרת)
+    if (-not $NoGit) {
+        Write-Step "בודק שהקוד במחשב זהה ל-GitHub..."
+        & git fetch --quiet origin 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Err "לא הצלחתי לבדוק מול GitHub (git fetch נכשל). בדוק רשת ונסה שוב."; $exitCode = 1; return }
+        $branch = (& git symbolic-ref --short -q HEAD)
+        if ($branch -ne 'main') { Write-Err "פרסום רק מהענף main (הענף הנוכחי: '$branch')."; $exitCode = 1; return }
+        $dirty = @(& git status --porcelain --untracked-files=no | Where-Object { $_ })
+        if ($dirty.Count) { Write-Err "יש $($dirty.Count) קבצים ששונו ולא נשמרו. הרץ git-sync.cmd ונסה שוב."; $exitCode = 1; return }
+        $counts = ((& git rev-list --left-right --count 'HEAD...@{u}') -split '\s+')
+        if ($LASTEXITCODE -ne 0) { Write-Err "לענף main אין מקביל בשרת (upstream)."; $exitCode = 1; return }
+        if ([int]$counts[0] -gt 0) { Write-Err "יש $($counts[0]) commits במחשב שעוד לא ב-GitHub. הרץ git-sync.cmd ונסה שוב."; $exitCode = 1; return }
+        if ([int]$counts[1] -gt 0) { Write-Err "יש $($counts[1]) commits חדשים ב-GitHub שעוד לא במחשב. הרץ git-sync.cmd ונסה שוב."; $exitCode = 1; return }
+        Write-Ok "המחשב זהה ל-GitHub (main)."
+    }
+
+    Write-Step "בדיקת קוד (npm run lint)..."
+    & npm run lint
+    if ($LASTEXITCODE -ne 0) { Write-Err "lint נכשל - לא מפרסמים. תקן את הבעיות שלמעלה."; $exitCode = 1; return }
+    Write-Ok "lint עבר."
+
     # --- 1. הגרסה באתר
     Write-Step "בודק מה הגרסה שבאתר..."
     $live = Get-LiveVersion
@@ -96,6 +123,7 @@ try {
     if ($Bump -ne 'none') {
         & npm version $Bump --no-git-tag-version 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { Write-Err "npm version נכשל."; $exitCode = 1; return }
+        $bumped = $true
     }
     $version = (Get-Content -LiteralPath 'package.json' -Raw -Encoding UTF8 | ConvertFrom-Json).version
     if ($live -and [version]$live -ge [version]$version) {
@@ -132,6 +160,7 @@ try {
 
     # --- 4. העלאה ל-R2 (latest.yml אחרון)
     Write-Step "מעלה לאתר ($PublicBase)..."
+    $uploadStarted = $true
     foreach ($f in $files) {
         Invoke-Wrangler @('r2', 'object', 'put', "$R2Bucket/$R2Prefix/$($f.Key)", '--file', $f.Path, '--content-type', $f.Type, '--cache-control', $f.Cache, '--remote')
         if ($LASTEXITCODE -ne 0) { Write-Err "ההעלאה של $($f.Key) נכשלה. אפשר להריץ שוב עם -Bump none."; $exitCode = 1; return }
@@ -161,13 +190,23 @@ try {
         & git add -- package.json package-lock.json
         & git commit -m "Release v$version" -- package.json package-lock.json 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) {
+            $committed = $true
             & git tag "v$version" 2>&1 | Out-Null
-            & git push --follow-tags 2>&1 | ForEach-Object { Write-Info "$_" }
-            if ($LASTEXITCODE -eq 0) { Write-Ok "נדחף: Release v$version" } else { Write-Warn "הדחיפה נכשלה. הרץ git push --follow-tags ידנית." }
-        } else { Write-Warn "לא נוצר commit לגרסה (אולי אין שינוי)." }
+            & git push --follow-tags origin main 2>&1 | ForEach-Object { Write-Info "$_" }
+            if ($LASTEXITCODE -eq 0) { Write-Ok "נדחף: Release v$version" }
+            else {
+                Write-Err "הגרסה $version כבר באוויר, אבל הדחיפה של מספר הגרסה ל-GitHub נכשלה."
+                Write-Info "הרץ git-sync.cmd (או git push --follow-tags) כדי ש-GitHub יתאים לגרסה שפורסמה."
+                $exitCode = 1
+            }
+        } else {
+            Write-Err "לא נוצר commit לגרסה $version - שמור אותו ידנית (git-sync.cmd), כדי ש-GitHub יתאים לגרסה שפורסמה."
+            $exitCode = 1
+        }
     }
 
     Write-Host ""
+    if ($exitCode -ne 0) { return }
     Write-Ok "פורסם! התוכנות המותקנות יורידו את $version בבדיקה הבאה (תוך 6 שעות, או 'בדיקת עדכונים' בחלון האודות)."
 }
 catch {
@@ -175,6 +214,11 @@ catch {
     $exitCode = 1
 }
 finally {
+    # כשל לפני ההעלאה: package.json חוזר לגרסה שבשרת, כדי שהריצה הבאה לא תדלג על מספר גרסה
+    if ($exitCode -ne 0 -and $bumped -and -not $uploadStarted -and -not $committed) {
+        & git checkout -- package.json package-lock.json 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Info "package.json הוחזר לגרסה הקודמת (שום דבר לא פורסם)." }
+    }
     if (Test-Path -LiteralPath $notesFile) { Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue }
     Pop-Location
     exit $exitCode
